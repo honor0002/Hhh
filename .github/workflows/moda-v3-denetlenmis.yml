@@ -1,0 +1,71 @@
+name: Moda V3 denetlenmis arşiv
+on:
+  push:
+    paths:
+      - '.github/workflows/moda-v3-denetlenmis.yml'
+  workflow_dispatch:
+permissions:
+  actions: read
+  contents: read
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: Moda-500-v3-aday
+          path: original
+          repository: honor0002/Hhh
+          run-id: 49228866711
+          github-token: ${{ github.token }}
+      - name: Repackage the visually reviewed selection
+        run: |
+          python - <<'PY'
+          import csv,json,shutil,hashlib
+          from pathlib import Path
+          from collections import Counter
+          src=Path('original')
+          out=Path('reviewed')
+          out.mkdir()
+          seeds={'mini_etek':34,'crop':55,'tayt':75,'dekolte':64}
+          extra={'mini_etek':[39,43,67,70,78,79,82,83,86,89,90,96,116,122],'crop':[56,66,68,75,80,87,88,111,112,115,117,120,125],'tayt':[76,77,81,82,83,86,89,94,97,100,102,103,105,107,108,109,114,115,117,119,120,122,125],'dekolte':[67,73,79,84,87,93,99,109,112,119,124]}
+          keep={f'{k}/{i:03}.jpg' for k,v in seeds.items() for i in list(range(1,v+1))+extra[k]}
+          assert len(keep)==289
+          with (src/'kaynaklar.csv').open(encoding='utf-8-sig',newline='') as f:
+              rows=list(csv.DictReader(f))
+          rows.sort(key=lambda r:(list(seeds).index(r['file'].split('/')[0]),r['file']))
+          assert len(rows)==500
+          fields=list(rows[0])+['v3_denetim']
+          selected=[]
+          poses=Counter()
+          for r in rows:
+              p=r['file'];cat=p.split('/')[0];n=int(Path(p).stem)
+              if p in keep:
+                  dest=out/p;dest.parent.mkdir(exist_ok=True)
+                  shutil.copy2(src/p,dest)
+                  if n<=seeds[cat]:
+                      r['v3_denetim']='onceki denetimden korundu'
+                  else:
+                      r['v3_denetim']='yeni gorsel onizleme denetiminde secildi'
+                      poses[r['pose']]+=1
+                  selected.append(r)
+              else:
+                  r['v3_denetim']='yeni gorsel onizleme denetiminde elendi'
+          assert len(selected)==289
+          for name,data in [('kaynaklar.csv',selected),('denetim_500.csv',rows)]:
+              with (out/name).open('w',encoding='utf-8-sig',newline='') as f:
+                  w=csv.DictWriter(f,fieldnames=fields);w.writeheader();w.writerows(data)
+          files=sorted(out.glob('*/*.jpg'))
+          hashes={hashlib.sha256(p.read_bytes()).hexdigest() for p in files}
+          assert len(files)==len(hashes)==289
+          report={'initial':500,'preserved':228,'new_selected':61,'selected_total':289,'rejected':211,'counts':{k:seeds[k]+len(extra[k]) for k in seeds},'new_predicted_poses':dict(poses),'review':'Thumbnail-based conservative visual review of all 272 new candidates; prior 228 retained byte-for-byte. Adult ages not independently verified, pose labels are model predictions, subtle duplicates may remain.'}
+          (out/'rapor.json').write_text(json.dumps(report,indent=2,ensure_ascii=False))
+          print(json.dumps(report),flush=True)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Moda-V3-Denetlenmis
+          path: reviewed/
+          if-no-files-found: error
+          retention-days: 7
