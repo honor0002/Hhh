@@ -1,0 +1,116 @@
+name: Moda 500 arsiv
+on:
+  push:
+    paths:
+      - '.github/workflows/moda-500.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  collect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - run: pip install requests pillow
+      - name: Collect openly licensed fashion photos
+        shell: bash
+        run: |
+          python - <<'PY'
+          import requests, time, random, csv, re, hashlib, io, html, json, zipfile
+          from pathlib import Path
+          from collections import deque
+          from PIL import Image, ImageOps, ImageStat
+          session=requests.Session()
+          session.headers['User-Agent']='FashionReferenceArchive/1.0 (https://github.com/honor0002/Hhh; Wikimedia photo attribution archive)'
+          api='https://commons.wikimedia.org/w/api.php'
+          roots={'mini_etek':['Women wearing miniskirts'],'crop':['Women wearing crop tops'],'tayt':['Women wearing leggings'],'dekolte':['Décolleté']}
+          out=Path('Moda_500'); out.mkdir(exist_ok=True)
+          rng=random.Random(2026)
+          banned=re.compile(r'\b(nude|naked|nudity|porn\w*|erotic|upskirt|downblouse|child\w*|teen\w*|schoolgirl|girl|junior|minor|baby|toddler|drawing|painting|illustration|mannequin|doll|ai.generated|swimwear|lingerie)\b',re.I)
+          def req(url,params=None):
+              for i in range(4):
+                  try:
+                      r=session.get(url,params=params,timeout=25)
+                      if r.status_code in (429,503): time.sleep(min(60, int(r.headers.get('Retry-After','5')))); continue
+                      r.raise_for_status(); return r
+                  except requests.RequestException:
+                      time.sleep(2**i)
+              return None
+          def query(params):
+              base={'action':'query','format':'json','formatversion':2,'maxlag':5,**params}
+              while True:
+                  r=req(api,base)
+                  if r is None: return
+                  try: data=r.json()
+                  except ValueError: return
+                  if 'error' in data: print(data['error']); return
+                  yield data.get('query',{})
+                  if 'continue' not in data: break
+                  base.update(data['continue'])
+                  time.sleep(.15)
+          def clean(s): return html.unescape(re.sub('<[^>]+>',' ',s or '')).strip()
+          def candidates(root):
+              seen=set(); titles=set(); q=deque([(root,0)])
+              while q and len(seen)<55:
+                  cat,depth=q.popleft()
+                  if cat in seen or banned.search(cat): continue
+                  seen.add(cat)
+                  for part in query({'list':'categorymembers','cmtitle':'Category:'+cat,'cmtype':'file|subcat','cmlimit':500}):
+                      for m in part.get('categorymembers',[]):
+                          title=m['title']
+                          if banned.search(title): continue
+                          if m['ns']==6 and title.lower().endswith(('.jpg','.jpeg','.png')): titles.add(title)
+                          elif m['ns']==14 and depth<2 and not re.search(r'\bin art\b|young|cosplay|portrait|by year',title,re.I): q.append((title.split(':',1)[1],depth+1))
+                  if len(titles)>1800: break
+              a=sorted(titles); rng.shuffle(a); return a
+          records=[]; hashes=set(); dhashes=[]; used=set(); counts={}
+          for category, cats in roots.items():
+              folder=out/category; folder.mkdir(exist_ok=True); n=0
+              titles=list(dict.fromkeys(t for cat in cats for t in candidates(cat)))
+              print(category,'candidates',len(titles),flush=True)
+              for start in range(0,len(titles),35):
+                  if n>=125: break
+                  batch=titles[start:start+35]
+                  for part in query({'titles':'|'.join(batch),'prop':'imageinfo','iiprop':'url|size|mime|extmetadata','iiurlwidth':1280,'iiextmetadatafilter':'Artist|LicenseShortName|LicenseUrl|ImageDescription|Categories'}):
+                      for page in part.get('pages',[]):
+                          if n>=125: break
+                          title=page.get('title',''); info=(page.get('imageinfo') or [{}])[0]
+                          if title in used or min(info.get('width',0),info.get('height',0))<480 or max(info.get('width',0),info.get('height',0))<800: continue
+                          md=info.get('extmetadata',{})
+                          val=lambda k: clean(md.get(k,{}).get('value',''))
+                          license=val('LicenseShortName')
+                          if not re.search(r'^CC BY|^CC0|public domain',license,re.I): continue
+                          if banned.search(title+' '+val('Categories')+' '+val('ImageDescription')): continue
+                          url=info.get('thumburl') or info.get('url')
+                          if not url: continue
+                          r=req(url)
+                          if r is None: continue
+                          try:
+                              im=ImageOps.exif_transpose(Image.open(io.BytesIO(r.content))).convert('RGB')
+                              if min(im.size)<350 or max(im.size)<800: continue
+                              if sum(ImageStat.Stat(im.resize((64,64))).stddev)<30: continue
+                              g=list(im.convert('L').resize((9,8)).getdata())
+                              d=sum((g[y*9+x]>g[y*9+x+1])<<(y*8+x) for y in range(8) for x in range(8))
+                              if any((d^v).bit_count()<=3 for v in dhashes): continue
+                              h=hashlib.sha256(r.content).hexdigest()
+                              if h in hashes: continue
+                              p=folder/f'{n+1:03}.jpg'; im.save(p,quality=94)
+                              hashes.add(h); dhashes.append(d); used.add(title); n+=1
+                              records.append([str(p.relative_to(out)),title,info.get('descriptionurl',''),license,val('LicenseUrl'),val('Artist'),'Resized/re-encoded JPEG; category-based candidate, manual review required'])
+                              print(category,n,flush=True)
+                          except Exception as e: print('skip',str(e)[:100])
+                          time.sleep(.2)
+              counts[category]=n
+          with (out/'kaynaklar.csv').open('w',encoding='utf-8-sig',newline='') as f:
+              w=csv.writer(f); w.writerow(['file','title','source','license','license_url','author','changes']); w.writerows(records)
+          (out/'rapor.json').write_text(json.dumps({'counts':counts,'total':sum(counts.values()),'target':500,'manual_visual_review':False},ensure_ascii=False,indent=2))
+          print(counts,flush=True)
+          PY
+      - name: Upload single archive
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Moda-500-fotograf
+          path: Moda_500/
+          if-no-files-found: error
+          retention-days: 7
