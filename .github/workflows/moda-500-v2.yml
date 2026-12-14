@@ -1,0 +1,218 @@
+name: Moda 500 genisletilmis
+on:
+  push:
+    paths:
+      - '.github/workflows/moda-500-v2.yml'
+  workflow_dispatch:
+permissions:
+  actions: read
+  contents: read
+jobs:
+  collect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: Moda-500-fotograf
+          path: original
+          repository: honor0002/Hhh
+          run-id: 49221443359
+          github-token: ${{ github.token }}
+      - run: |
+          pip install --index-url https://download.pytorch.org/whl/cpu torch torchvision
+          pip install 'transformers==4.49.0' requests pillow
+      - name: Select new fashion references
+        shell: bash
+        run: |
+          python - <<'PY'
+          import requests, time, random, csv, re, hashlib, io, html, json, shutil
+          from pathlib import Path
+          from collections import deque, Counter
+          from PIL import Image, ImageOps, ImageStat, ImageDraw
+          import torch
+          from transformers import CLIPModel, CLIPProcessor
+          torch.set_num_threads(3)
+          torch.set_grad_enabled(False)
+          model=CLIPModel.from_pretrained('openai/clip-vit-base-patch32').eval()
+          proc=CLIPProcessor.from_pretrained('openai/clip-vit-base-patch32')
+          source=Path('original'); out=Path('Moda_500_v2'); out.mkdir(exist_ok=True)
+          approved={'crop':[4,5,7,15,16,19,20,23,50,54,68,71,73,77,86,94,100,101,106,107],'dekolte':[6,11,19,22,30,34,37,41,46,55,58,66,79,82,85,87,88,98,102,110,111,113,114,119,121,122,125],'mini_etek':[5,17,32,35,38,39,41,42,50,69,85,106,110,119,121,123],'tayt':[2,19,21,25,29,30,31,32,33,35,36,37,40,41,45,54,60,69,74,75,84,86,92,93,96,98,103,108,110,119]}
+          roots={'mini_etek':['Women wearing miniskirts'],'crop':['Women wearing crop tops'],'tayt':['Women wearing leggings'],'dekolte':['Décolleté']}
+          words={'mini_etek':'mini skirt','crop':'crop top','tayt':'leggings','dekolte':'low neckline dress or top'}
+          with (source/'kaynaklar.csv').open(encoding='utf-8-sig') as f: old=list(csv.DictReader(f))
+          byfile={r['file']:r for r in old}
+          excluded={r['title'] for r in old}
+          hashes=set(); dhashes=[]; records=[]; counts={}; pose_counts={}; used=set(excluded)
+          def dh(im):
+              g=list(im.convert('L').resize((9,8)).getdata())
+              return sum((g[y*9+x]>g[y*9+x+1])<<(y*8+x) for y in range(8) for x in range(8))
+          for cat,nums in approved.items():
+              folder=out/cat; folder.mkdir(exist_ok=True)
+              for i,num in enumerate(nums,1):
+                  key=f'{cat}/{num:03}.jpg'; dst=folder/f'{i:03}.jpg'
+                  shutil.copy2(source/key,dst)
+                  r=dict(byfile[key]); r['file']=str(dst.relative_to(out)); r.update(review='previous visual shortlist',pose='not independently labeled',score='',age_verified='no')
+                  records.append(r); im=Image.open(dst); dhashes.append(dh(im)); hashes.add(hashlib.sha256(dst.read_bytes()).hexdigest())
+              counts[cat]=len(nums)
+          assert sum(counts.values())==93
+          session=requests.Session()
+          session.headers['User-Agent']='FashionReferenceArchive/2.0 (https://github.com/honor0002/Hhh; Wikimedia licensed references)'
+          api='https://commons.wikimedia.org/w/api.php'
+          rng=random.Random(212)
+          banned=re.compile(r'\b(nude|naked|nudity|porn\w*|erotic|upskirt|downblouse|child\w*|teen\w*|schoolgirl|girl|junior|minor|baby|toddler|drawing|painting|illustration|mannequin|doll|ai.generated|swimwear|lingerie|cosplay)\b',re.I)
+          def req(url,params=None):
+              for i in range(3):
+                  try:
+                      r=session.get(url,params=params,timeout=20)
+                      if r.status_code in (429,503):
+                          time.sleep(min(30,int(r.headers.get('Retry-After','3')))); continue
+                      r.raise_for_status(); return r
+                  except (requests.RequestException,ValueError): time.sleep(2**i)
+              return None
+          def query(params,max_pages=12):
+              base={'action':'query','format':'json','formatversion':2,'maxlag':5,**params}
+              for i in range(max_pages):
+                  r=req(api,base)
+                  if r is None:return
+                  try: data=r.json()
+                  except ValueError:return
+                  if 'error' in data: print(data['error'],flush=True);return
+                  yield data.get('query',{})
+                  if 'continue' not in data:break
+                  base.update(data['continue']);time.sleep(.15)
+          def clean(s):return html.unescape(re.sub('<[^>]+>',' ',s or '')).strip()
+          def good_title(s):return s.lower().endswith(('.jpg','.jpeg','.png')) and not banned.search(s) and s not in excluded
+          def search(q):
+              for part in query({'list':'search','srnamespace':6,'srlimit':100,'srsearch':q},max_pages=3):
+                  for x in part.get('search',[]):
+                      if good_title(x['title']):yield x['title']
+          def candidates(root):
+              seen=set(); titles=set(); q=deque([(root,0)])
+              while q and len(seen)<95:
+                  cat,depth=q.popleft()
+                  if cat in seen or banned.search(cat):continue
+                  seen.add(cat)
+                  for part in query({'list':'categorymembers','cmtitle':'Category:'+cat,'cmtype':'file|subcat','cmlimit':500}):
+                      for m in part.get('categorymembers',[]):
+                          title=m['title']
+                          if banned.search(title):continue
+                          if m['ns']==6 and good_title(title):titles.add(title)
+                          elif m['ns']==14 and depth<3 and not re.search(r'\bin art\b|young|portrait|by year',title,re.I):q.append((title.split(':',1)[1],depth+1))
+                  if len(titles)>3500:break
+              a=sorted(titles);rng.shuffle(a);return a
+          def tf(prompts):
+              data=proc(text=prompts,return_tensors='pt',padding=True)
+              return torch.nn.functional.normalize(model.get_text_features(**data),dim=-1)
+          pose_prompts=['fashion photograph of a woman lying horizontally on a couch, bed or grass fully dressed in everyday clothing','fashion photograph of a woman in side profile, body viewed from the side','fashion photograph of a woman sitting in everyday clothes','fashion photograph of a woman standing front facing or walking']
+          pose_names=['lying','side','sitting','standing']
+          pose_emb=tf(pose_prompts)
+          report={}
+          for cat,cats in roots.items():
+              target=125-counts[cat]; folder=out/cat; word=words[cat]
+              pos=['a clear color full body fashion photograph of an adult woman wearing '+word,'a clear color fashion photograph of a woman wearing '+word+', the clothing is visible']
+              neg=['a photograph of a man wearing mens clothing','a closeup portrait of a face without visible outfit','a crowd of people far away','a photograph of a woman wearing a different outfit, long trousers or long skirt','a drawing or black and white photograph','a product photograph of clothing without a person']
+              if cat=='tayt':neg[3]='a woman wearing loose trousers, jeans or a skirt'
+              if cat=='dekolte':neg[3]='a woman wearing a high neck shirt or covered neckline'
+              if cat=='crop':neg[3]='a woman wearing a normal long shirt with covered waist'
+              if cat=='mini_etek':neg[3]='a woman wearing a long skirt, shorts or pants'
+              emb=tf(pos+neg)
+              prioritized=[]
+              for term in (f'woman "{word}" lying',f'woman "{word}" reclining',f'woman "{word}" side view',f'woman "{word}" profile',f'woman "{word}" sitting'):
+                  prioritized.extend(search(term))
+              general=[t for root in cats for t in candidates(root)]
+              titles=list(dict.fromkeys(prioritized+general))
+              print(cat,'new candidates',len(titles),'pose search',len(prioritized),flush=True)
+              pool=[]; temp=Path('temp')/cat;temp.mkdir(parents=True,exist_ok=True)
+              local_dh=[]; selected_pose=Counter()
+              for start in range(0,min(len(titles),1500),25):
+                  if len(pool)>=target*3 and sum(x[1] in ['lying','side'] for x in pool)>=target//2:break
+                  for part in query({'titles':'|'.join(titles[start:start+25]),'prop':'imageinfo','iiprop':'url|size|mime|extmetadata','iiurlwidth':1280,'iiextmetadatafilter':'Artist|LicenseShortName|LicenseUrl|ImageDescription|Categories'}):
+                      pending=[]
+                      for page in part.get('pages',[]):
+                          title=page.get('title',''); info=(page.get('imageinfo') or [{}])[0]
+                          if title in used or min(info.get('width',0),info.get('height',0))<480 or max(info.get('width',0),info.get('height',0))<800:continue
+                          md=info.get('extmetadata',{});val=lambda k:clean(md.get(k,{}).get('value',''))
+                          license=val('LicenseShortName')
+                          if not re.search(r'^CC BY|^CC0|public domain',license,re.I):continue
+                          if banned.search(title+' '+val('Categories')+' '+val('ImageDescription')):continue
+                          url=info.get('thumburl') or info.get('url')
+                          if not url:continue
+                          r=req(url)
+                          if r is None:continue
+                          try:
+                              im=ImageOps.exif_transpose(Image.open(io.BytesIO(r.content))).convert('RGB')
+                              if min(im.size)<350 or max(im.size)<800:continue
+                              rgb=im.resize((64,64)); hist=ImageStat.Stat(rgb)
+                              if sum(hist.stddev)<30:continue
+                              import PIL.ImageChops as ch
+                              if max(ImageStat.Stat(ch.difference(rgb.getchannel(0),rgb.getchannel(1))).mean[0],ImageStat.Stat(ch.difference(rgb.getchannel(1),rgb.getchannel(2))).mean[0])<3:continue
+                              d=dh(im)
+                              if any((d^v).bit_count()<=5 for v in dhashes+local_dh):continue
+                              h=hashlib.sha256(r.content).hexdigest()
+                              if h in hashes:continue
+                              local_dh.append(d);hashes.add(h)
+                              meta={'title':title,'source':info.get('descriptionurl',''),'license':license,'license_url':val('LicenseUrl'),'author':val('Artist'),'changes':'Resized/re-encoded JPEG'}
+                              pending.append((im,d,meta))
+                          except Exception as e:print('skip',str(e)[:120],flush=True)
+                          time.sleep(.15)
+                      if not pending:continue
+                      for offset in range(0,len(pending),8):
+                          batch=pending[offset:offset+8]
+                          px=proc(images=[v[0] for v in batch],return_tensors='pt')['pixel_values']
+                          ie=torch.nn.functional.normalize(model.get_image_features(pixel_values=px),dim=-1)
+                          sc=(ie@emb.T).tolist();ps=(ie@pose_emb.T).tolist()
+                          for (im,d,meta),s,p in zip(batch,sc,ps):
+                              margin=max(s[:2])-max(s[2:]);pose=pose_names[max(range(4),key=lambda j:p[j])]
+                              if margin<-.012:continue
+                              quality=margin+0.25*max(s[:2])
+                              fname=temp/f'{len(pool):04}.jpg';im.save(fname,quality=94)
+                              pool.append((quality,pose,fname,d,meta,margin))
+                      print(cat,'eligible pool',len(pool),flush=True)
+              pool.sort(key=lambda x:x[0],reverse=True)
+              selected=[];taken=set()
+              # Prioritize side and lying candidates, but avoid labeling uncertain poses as verified.
+              quotas={'lying':round(target*.25),'side':round(target*.30),'sitting':round(target*.20),'standing':round(target*.25)}
+              for pose,quota in quotas.items():
+                  for item in pool:
+                      if selected_pose[pose]>=quota or len(selected)>=target:break
+                      if item[1]!=pose or item[2] in taken or any((item[3]^v).bit_count()<=5 for v in dhashes):continue
+                      selected.append(item);taken.add(item[2]);dhashes.append(item[3]);selected_pose[pose]+=1
+              for item in pool:
+                  if len(selected)>=target:break
+                  if item[2] in taken or any((item[3]^v).bit_count()<=5 for v in dhashes):continue
+                  selected.append(item);taken.add(item[2]);dhashes.append(item[3]);selected_pose[item[1]]+=1
+              for quality,pose,p,d,meta,margin in selected:
+                  counts[cat]+=1;dst=folder/f'{counts[cat]:03}.jpg';shutil.copy2(p,dst)
+                  used.add(meta['title']);records.append(dict(meta,file=str(dst.relative_to(out)),review='CLIP candidate; manual visual review required',pose=pose,score=round(margin,4),age_verified='no'))
+              pose_counts[cat]=dict(selected_pose)
+              report[cat]={'seed':len(approved[cat]),'new':len(selected),'total':counts[cat],'predicted_poses':dict(selected_pose),'candidate_pool':len(pool)}
+              print(cat,report[cat],flush=True)
+          with (out/'kaynaklar.csv').open('w',encoding='utf-8-sig',newline='') as f:
+              w=csv.DictWriter(f,fieldnames=['file','title','source','license','license_url','author','changes','review','pose','score','age_verified'],extrasaction='ignore');w.writeheader();w.writerows(records)
+          (out/'rapor.json').write_text(json.dumps({'preserved':93,'counts':counts,'total':sum(counts.values()),'new':sum(counts.values())-93,'target':500,'categories':report,'new_images_manual_visual_review':False,'pose_labels_are_predictions':True},indent=2,ensure_ascii=False))
+          for cat in roots:
+              imgs=sorted((out/cat).glob('*.jpg'))
+              for page in range(0,len(imgs),40):
+                  sheet=Image.new('RGB',(1000,((len(imgs[page:page+40])+7)//8)*155),'white');draw=ImageDraw.Draw(sheet)
+                  for j,p in enumerate(imgs[page:page+40]):
+                      im=Image.open(p);im.thumbnail((120,132));x=(j%8)*125;y=(j//8)*155;sheet.paste(im,(x+(120-im.width)//2,y));draw.text((x+3,y+133),p.stem,fill='black')
+                  previews=Path('previews');previews.mkdir(exist_ok=True);sheet.save(previews/f'{cat}_{page//40+1}.jpg',quality=90)
+          print('FINAL',json.dumps(report),flush=True)
+          PY
+      - name: Upload combined archive
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Moda-500-v2-aday
+          path: Moda_500_v2/
+          if-no-files-found: error
+          retention-days: 7
+      - name: Upload review sheets
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Moda-v2-denetim
+          path: previews/
+          if-no-files-found: warn
+          retention-days: 7
